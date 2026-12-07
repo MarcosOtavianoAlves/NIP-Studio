@@ -1,0 +1,6 @@
+{
+  "name": "NIP Studio — Neural Investigation Protocol & NCM Engine",
+  "description": "Middleware cognitivo simbólico-probabilístico para compilação estrutural de estados epistêmicos (NIP), mitigação da cristalização prematura (PNCP) e geração hierárquica Next-Concept Modeling (NCM).",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
