@@ -5,8 +5,17 @@ import { DagLineageDatasetView } from './components/DagLineageDatasetView';
 import { HypergraphWorkspace } from './components/HypergraphWorkspace';
 import { PrimarySourcePaperView } from './components/PrimarySourcePaperView';
 import {
+  auditImportedGraphIr,
   calculatePNCPMetrics,
+  calculateTokenReductions,
   computeSnapshotHash,
+  DEFAULT_PNCP_FORMULA_META,
+  DEFAULT_PNCP_PARAMS,
+  DEFAULT_PROPAGATION_PARAMS,
+  DIALOGUE_TOKEN_FACTOR,
+  ENGINE_VERSION,
+  estimateDialogueTokens,
+  HASH_ALGORITHM,
   INITIAL_SNAPSHOTS,
   propagateEpistemicState,
 } from './lib/nipMathEngine';
@@ -15,8 +24,12 @@ import {
   EntityCategory,
   EpistemicEdge,
   EpistemicVertex,
+  ExtractionCostEntry,
+  GraphIRExportPayload,
+  GraphIRImportAuditResult,
   NIPSnapshot,
   PNCPParameters,
+  PropagationParams,
   RelationType,
   TransformationOperator,
 } from './types/nip';
@@ -33,26 +46,32 @@ export default function App() {
   const [snapshots, setSnapshots] = useState<NIPSnapshot[]>(INITIAL_SNAPSHOTS);
   const [activeSnapshotId, setActiveSnapshotId] = useState<string>('S_18');
   const [ncmEnabled, setNcmEnabled] = useState<boolean>(true);
-
-  const [pncpParams, setPncpParams] = useState<PNCPParameters>({
-    epsilonMin: 0.18,
-    eta: 0.85,
-    irreversibility: 0.35,
-    tauMat: 0.42,
-    lambda: 0.92,
-  });
+  const [pncpParams, setPncpParams] =
+    useState<PNCPParameters>(DEFAULT_PNCP_PARAMS);
+  const [propagationParams, setPropagationParams] =
+    useState<PropagationParams>(DEFAULT_PROPAGATION_PARAMS);
+  const [extractionCostLog, setExtractionCostLog] = useState<
+    ExtractionCostEntry[]
+  >([]);
 
   const activeSnapshot = useMemo(
-    () => snapshots.find((s) => s.id === activeSnapshotId) || snapshots[snapshots.length - 1],
+    () =>
+      snapshots.find((s) => s.id === activeSnapshotId) ||
+      snapshots[snapshots.length - 1],
     [snapshots, activeSnapshotId]
   );
 
   const pncpMetrics = useMemo(
-    () => calculatePNCPMetrics(activeSnapshot.vertices, pncpParams),
+    () =>
+      calculatePNCPMetrics(
+        activeSnapshot.vertices,
+        pncpParams,
+        DEFAULT_PNCP_FORMULA_META
+      ),
     [activeSnapshot.vertices, pncpParams]
   );
 
-  /** Perturba s_i ou \kappa_i de um vértice e executa propagação amortecida (Equação 3) */
+  /** Perturba s_i ou \kappa_i de um vértice e executa propagação local amortecida (Eq. 3, offset=0) */
   const handlePerturbVertex = (vertexId: string, newValue: number) => {
     setSnapshots((prev) =>
       prev.map((snap) => {
@@ -80,10 +99,10 @@ export default function App() {
           directlyUpdated,
           snap.edges,
           pncpParams.lambda,
-          3
+          propagationParams,
+          [vertexId]
         );
 
-        // Garante que o vértice diretamente manipulado preserve exatamente o valor do slider
         const finalVertices = updatedVertices.map((v) =>
           v.id === vertexId
             ? {
@@ -99,7 +118,12 @@ export default function App() {
 
         return {
           ...snap,
-          hash: computeSnapshotHash(snap.k, finalVertices, snap.edges),
+          hash: computeSnapshotHash(
+            snap.k,
+            finalVertices,
+            snap.edges,
+            snap.transformations.map((t) => t.id)
+          ),
           vertices: finalVertices,
         };
       })
@@ -151,13 +175,19 @@ export default function App() {
           nextVerticesRaw,
           nextEdges,
           pncpParams.lambda,
-          3
+          propagationParams,
+          [createdVertex.id, targetId]
         );
 
         return {
           ...snap,
           compiledTokens: snap.compiledTokens + 45,
-          hash: computeSnapshotHash(snap.k, updatedVertices, nextEdges),
+          hash: computeSnapshotHash(
+            snap.k,
+            updatedVertices,
+            nextEdges,
+            snap.transformations.map((t) => t.id)
+          ),
           vertices: updatedVertices,
           edges: nextEdges,
         };
@@ -196,7 +226,7 @@ export default function App() {
     );
   };
 
-  /** Consolida uma perturbação do Loop de 11 Estágios gerando um novo Snapshot S_{k+1} no DAG */
+  /** Consolida uma perturbação do Loop de 11 Estágios gerando novo Snapshot S_{k+1} no DAG */
   const handleCommitPerturbation = (payload: {
     newVertexCategory: EntityCategory;
     newVertexTitle: string;
@@ -238,7 +268,8 @@ export default function App() {
         payload.newVertexCategory === 'C' ? 'κ = 0,62 (Ativo)' : 'Compilado',
       origin: `Commit v0.${nextK} (${payload.relation} ${payload.targetVertexId})`,
       domain: payload.newVertexDomain,
-      llr: payload.llr,
+      llr: payload.newVertexCategory === 'EV' ? payload.llr : undefined,
+      llrEstimated: false,
       vector: {
         s: 0.88,
         iota: 0.84,
@@ -253,7 +284,10 @@ export default function App() {
 
     const verticesWithTargetDelta = activeSnapshot.vertices.map((v) => {
       if (v.id !== payload.targetVertexId) return v;
-      const clampedS = Math.max(0.1, Math.min(0.99, v.vector.s + payload.premiseDelta));
+      const clampedS = Math.max(
+        0.1,
+        Math.min(0.99, v.vector.s + payload.premiseDelta)
+      );
       return {
         ...v,
         vector: {
@@ -277,17 +311,37 @@ export default function App() {
       combinedVertices,
       combinedEdges,
       pncpParams.lambda,
-      3
+      propagationParams,
+      [newVertexId, payload.targetVertexId]
     );
 
-    const newHash = computeSnapshotHash(nextK, updatedVertices, combinedEdges);
-    const nextPncp = calculatePNCPMetrics(updatedVertices, pncpParams);
+    const newOperatorId = `T-${String(
+      activeSnapshot.transformations.length + 8
+    ).padStart(2, '0')}`;
+    const allTransformIds = [
+      newOperatorId,
+      ...activeSnapshot.transformations.map((t) => t.id),
+    ];
+
+    const newHash = computeSnapshotHash(
+      nextK,
+      updatedVertices,
+      combinedEdges,
+      allTransformIds
+    );
+    const nextPncp = calculatePNCPMetrics(
+      updatedVertices,
+      pncpParams,
+      DEFAULT_PNCP_FORMULA_META
+    );
+
+    const nowIso = new Date().toISOString();
 
     const newOperator: TransformationOperator = {
-      id: `T-${String(activeSnapshot.transformations.length + 8).padStart(2, '0')}`,
+      id: newOperatorId,
       commitVersion: `v0.${nextK}`,
       hash: newHash,
-      timestamp: '2026-10-31 18:45',
+      timestamp: nowIso,
       branch: activeSnapshot.branch,
       fromSnapshot: activeSnapshot.id,
       toSnapshot: nextSnapshotId,
@@ -296,11 +350,17 @@ export default function App() {
       destinationConcept: payload.destinationConcept,
       motivation: payload.motivation,
       empiricalLink: `Compilado via Loop Agêntico 11 Estágios (${
-        ncmEnabled ? 'NIP + NCM Coarse-to-Fine' : 'NIP Isolado'
+        ncmEnabled
+          ? 'NIP + NCM (simulação conceitual)'
+          : 'NIP Isolado'
       })`,
-      crystallizationAtCommit: nextPncp.crystallizationIndex,
+      crystallizationAtCommit: Number(nextPncp.crystallizationIndex.toFixed(6)),
       ncmConditioned: ncmEnabled,
     };
+
+    // Item 4: separação rigorosa de diálogo real (+1450 pal. -> +1958 tok) vs. cenário Tabela 2 (+38000 tok)
+    const addedDialogueWords = 1450;
+    const addedDialogueTokens = estimateDialogueTokens(addedDialogueWords);
 
     const createdSnapshot: NIPSnapshot = {
       id: nextSnapshotId,
@@ -308,10 +368,11 @@ export default function App() {
       branch: activeSnapshot.branch,
       parentId: activeSnapshot.id,
       hash: newHash,
-      timestamp: '2026-10-31 18:45',
+      timestamp: nowIso,
       label: `${nextSnapshotId} — ${payload.operatorTitle.slice(0, 44)}`,
-      rawWordsEquivalent: activeSnapshot.rawWordsEquivalent + 1450,
-      rawTokensEquivalent: activeSnapshot.rawTokensEquivalent + 38000,
+      rawWordsEquivalent: activeSnapshot.rawWordsEquivalent + addedDialogueWords,
+      dialogueTokens: activeSnapshot.dialogueTokens + addedDialogueTokens,
+      scenarioCumulativeTokens: activeSnapshot.scenarioCumulativeTokens + 38000,
       compiledTokens: activeSnapshot.compiledTokens + 65,
       energyLevel: activeSnapshot.energyLevel,
       vertices: updatedVertices,
@@ -323,11 +384,24 @@ export default function App() {
     setActiveSnapshotId(nextSnapshotId);
   };
 
-  /** Cria um branch investigativo isolado (Seção 7.2) */
+  /** Cria um branch investigativo isolado (Seção 7.2) recalculando o hash para o novo k */
   const handleCreateBranch = (branchName: string) => {
     const nextK = Math.max(...snapshots.map((s) => s.k)) + 1;
     const branchSnapId = `S_${nextK}`;
     const cleanBranch = branchName.toLowerCase().replace(/[^a-z0-9-_]/g, '-');
+    const clonedVertices = activeSnapshot.vertices.map((v) => ({
+      ...v,
+      vector: { ...v.vector },
+    }));
+    const clonedEdges = [...activeSnapshot.edges];
+    const clonedTransforms = [...activeSnapshot.transformations];
+
+    const branchHash = computeSnapshotHash(
+      nextK,
+      clonedVertices,
+      clonedEdges,
+      clonedTransforms.map((t) => t.id)
+    );
 
     const branchedSnapshot: NIPSnapshot = {
       ...activeSnapshot,
@@ -335,28 +409,41 @@ export default function App() {
       k: nextK,
       branch: cleanBranch,
       parentId: activeSnapshot.id,
+      hash: branchHash,
+      timestamp: new Date().toISOString(),
       label: `${branchSnapId} [Branch: ${cleanBranch}] — Bifurcação Isolada`,
-      vertices: activeSnapshot.vertices.map((v) => ({
-        ...v,
-        vector: { ...v.vector },
-      })),
-      edges: [...activeSnapshot.edges],
-      transformations: [...activeSnapshot.transformations],
+      vertices: clonedVertices,
+      edges: clonedEdges,
+      transformations: clonedTransforms,
     };
 
     setSnapshots((prev) => [...prev, branchedSnapshot]);
     setActiveSnapshotId(branchSnapId);
   };
 
-  /** Exporta o arquivo serializado Graph-IR JSON (Vendor Lock-in Zero - Seção 7.4) */
+  /** Item 11: Exportação Graph-IR completamente auditável e reproduzível */
   const handleExportGraphIr = () => {
-    const payload = {
+    const reductions = calculateTokenReductions(activeSnapshot);
+    const payload: GraphIRExportPayload = {
       protocol: 'Neural Investigation Protocol (NIP) v1.0',
       referenceModel: 'Next-Concept Modeling (NCM, arXiv:2610.14162)',
+      engineVersion: ENGINE_VERSION,
+      hashAlgorithm: HASH_ALGORITHM,
       exportedAt: new Date().toISOString(),
       ncmModeEnabled: ncmEnabled,
+      dialogueTokenFactor: DIALOGUE_TOKEN_FACTOR,
+      tokenAccounting: {
+        dialogueWords: activeSnapshot.rawWordsEquivalent,
+        dialogueTokens: activeSnapshot.dialogueTokens,
+        scenarioCumulativeTokens: activeSnapshot.scenarioCumulativeTokens,
+        compiledTokens: activeSnapshot.compiledTokens,
+        reductionVsDialoguePercent: reductions.reductionVsDialoguePercent,
+        reductionVsScenarioPercent: reductions.reductionVsScenarioPercent,
+      },
       pncpParameters: pncpParams,
       pncpMetrics,
+      formulaMeta: pncpMetrics.formulaMeta,
+      propagationParams,
       snapshot: activeSnapshot,
     };
     const blob = new Blob([JSON.stringify(payload, null, 2)], {
@@ -370,42 +457,44 @@ export default function App() {
     URL.revokeObjectURL(url);
   };
 
-  /** Importa um Snapshot Graph-IR JSON externo */
-  const handleImportGraphIr = (jsonText: string): boolean => {
-    try {
-      const parsed = JSON.parse(jsonText);
-      const snapCandidate: NIPSnapshot = parsed.snapshot || parsed;
-      if (!snapCandidate || !Array.isArray(snapCandidate.vertices)) {
-        return false;
-      }
-      const importedId = snapCandidate.id || `S_${snapshots.length + 20}`;
-      const normalized: NIPSnapshot = {
-        ...activeSnapshot,
-        ...snapCandidate,
-        id: importedId,
-      };
-      setSnapshots((prev) => [
-        ...prev.filter((s) => s.id !== importedId),
-        normalized,
-      ]);
-      setActiveSnapshotId(importedId);
-      return true;
-    } catch {
-      return false;
-    }
+  /** Item 11: Audita um JSON Graph-IR importado antes de aceitar */
+  const handleAuditGraphIr = (jsonText: string): GraphIRImportAuditResult => {
+    return auditImportedGraphIr(jsonText, pncpParams, propagationParams);
   };
 
-  /** Restaura o Snapshot S_18 Canônico */
+  /** Confirma carregamento de um snapshot após auditoria (ou confirmação explícita do usuário) */
+  const handleCommitAuditedImport = (auditResult: GraphIRImportAuditResult) => {
+    if (!auditResult.parsedOk || !auditResult.recalculatedSnapshot) return;
+    const importedSnap = auditResult.recalculatedSnapshot;
+    if (auditResult.importedPncpParams) {
+      setPncpParams(auditResult.importedPncpParams);
+    }
+    if (auditResult.importedPropagationParams) {
+      setPropagationParams(auditResult.importedPropagationParams);
+    }
+    setSnapshots((prev) => [
+      ...prev.filter((s) => s.id !== importedSnap.id),
+      importedSnap,
+    ]);
+    setActiveSnapshotId(importedSnap.id);
+  };
+
+  /** Restaura o Snapshot S_18 Canônico e parâmetros padrão */
   const handleResetCanonical = () => {
     setSnapshots(INITIAL_SNAPSHOTS);
     setActiveSnapshotId('S_18');
+    setPncpParams(DEFAULT_PNCP_PARAMS);
+    setPropagationParams(DEFAULT_PROPAGATION_PARAMS);
+  };
+
+  const handleRecordExtractionCost = (entry: ExtractionCostEntry) => {
+    setExtractionCostLog((prev) => [entry, ...prev]);
   };
 
   return (
     <div className="min-h-screen flex flex-col bg-slate-50 text-slate-900">
       {/* Top Bar Contract: 3 zonas estritas separadas por gap-8 */}
       <header className="bg-white border-b border-slate-200 px-6 py-3.5 flex items-center justify-between gap-8 sticky top-0 z-30">
-        {/* Zona 1: Wordmark em linha única */}
         <a
           href="#top"
           onClick={(e) => {
@@ -417,7 +506,6 @@ export default function App() {
           NIP Studio · NCM
         </a>
 
-        {/* Zona 2: 5 Links de Navegação concisos em linha única */}
         <nav className="flex items-center gap-6 text-xs font-medium text-slate-600 overflow-x-auto">
           <button
             type="button"
@@ -476,7 +564,6 @@ export default function App() {
           </button>
         </nav>
 
-        {/* Zona 3: 1 Ação Primária */}
         <div className="flex items-center shrink-0">
           <button
             type="button"
@@ -488,13 +575,13 @@ export default function App() {
         </div>
       </header>
 
-      {/* Conteúdo Principal do Sistema Operacional da Investigação */}
       <main className="flex-1 max-w-[1440px] w-full mx-auto px-6 py-6">
         {activeTab === 'hypergraph' && (
           <HypergraphWorkspace
             snapshot={activeSnapshot}
             pncpParams={pncpParams}
             pncpMetrics={pncpMetrics}
+            propagationParams={propagationParams}
             ncmEnabled={ncmEnabled}
             onToggleNcm={setNcmEnabled}
             onUpdatePncpParams={setPncpParams}
@@ -518,6 +605,7 @@ export default function App() {
                 )
               );
             }}
+            onRecordExtractionCost={handleRecordExtractionCost}
             onCommitPerturbation={handleCommitPerturbation}
           />
         )}
@@ -529,17 +617,21 @@ export default function App() {
             onSelectSnapshot={setActiveSnapshotId}
             onCreateBranch={handleCreateBranch}
             onExportGraphIr={handleExportGraphIr}
-            onImportGraphIr={handleImportGraphIr}
+            onAuditGraphIr={handleAuditGraphIr}
+            onCommitAuditedImport={handleCommitAuditedImport}
           />
         )}
 
         {activeTab === 'bcil_benchmark' && (
           <BcilBenchmarkEfficiencyView
             snapshot={activeSnapshot}
+            pncpParams={pncpParams}
             pncpMetrics={pncpMetrics}
+            propagationParams={propagationParams}
             ncmEnabled={ncmEnabled}
+            extractionCostLog={extractionCostLog}
             onExecuteAdversarialProbeOnGraph={() => {
-              handlePerturbVertex('P-01', 0.42);
+              handlePerturbVertex('P-01', 0.2);
             }}
           />
         )}
@@ -547,13 +639,26 @@ export default function App() {
         {activeTab === 'primary_paper' && <PrimarySourcePaperView />}
       </main>
 
-      {/* Rodapé Limpo e Discreto */}
+      {/* Rodapé com X_k (Eq. 4) e Pressão Auxiliar separados (Item 1f) */}
       <footer className="bg-white border-t border-slate-200 px-6 py-4 text-xs text-slate-500 flex flex-wrap items-center justify-between gap-4">
         <div>
-          Neural Investigation Protocol (NIP v1.0) · Compilação Estrutural de Estados Epistêmicos & Next-Concept Modeling (arXiv:2610.14162)
+          Neural Investigation Protocol (NIP v1.0 · {ENGINE_VERSION}) · Compilação Estrutural de Estados Epistêmicos & Simulação Conceitual NCM
         </div>
-        <div className="font-mono">
-          Snapshot Ativo: {activeSnapshot.id} · X_k = {pncpMetrics.crystallizationIndex.toFixed(3)} · Modo: {ncmEnabled ? 'NIP + NCM' : 'NIP Isolado'}
+        <div className="font-mono tabular-nums flex flex-wrap items-center gap-2">
+          <span>Snapshot: {activeSnapshot.id}</span>
+          <span aria-hidden="true">·</span>
+          <span>X_k (Eq. 4) = {pncpMetrics.crystallizationIndex.toFixed(6)}</span>
+          <span aria-hidden="true">·</span>
+          <span
+            className="cursor-help underline decoration-dotted"
+            title="Pressão de Cristalização Auxiliar (blend heurístico nip-x-1.0 documentado em formulaMeta)"
+          >
+            Pressão aux. = {pncpMetrics.crystallizationPressure.toFixed(4)}
+          </span>
+          <span aria-hidden="true">·</span>
+          <span>
+            τ_crit = {pncpMetrics.criticalThreshold.toFixed(4)}
+          </span>
         </div>
       </footer>
     </div>

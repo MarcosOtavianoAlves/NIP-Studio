@@ -1,13 +1,16 @@
 import React, { useState } from 'react';
+import { calculateTokenReductions } from '../lib/nipMathEngine';
 import {
   EnergyStateLevel,
   EntityCategory,
+  ExtractionCostEntry,
   NIPSnapshot,
   NCMCoarseCode,
   NCMResidualBridge,
   PipelineStageExecution,
   PNCPMetrics,
   RelationType,
+  TokenUsageRecord,
 } from '../types/nip';
 
 interface AgenticPipelineNcmViewProps {
@@ -16,6 +19,7 @@ interface AgenticPipelineNcmViewProps {
   ncmEnabled: boolean;
   onToggleNcm: (enabled: boolean) => void;
   onChangeEnergyLevel: (level: EnergyStateLevel) => void;
+  onRecordExtractionCost: (entry: ExtractionCostEntry) => void;
   onCommitPerturbation: (payload: {
     newVertexCategory: EntityCategory;
     newVertexTitle: string;
@@ -36,9 +40,9 @@ interface AgenticPipelineNcmViewProps {
 const PRESET_PERTURBATIONS = [
   {
     id: 'preset-ncm',
-    label: 'Sinergia NCM 725M + Estado S_18 (Seção 2.1)',
+    label: 'Sinergia Conceitual NCM + Estado S_18 (Seção 2.1)',
     targetId: 'H-15',
-    text: 'Condicionar o nível conceitual mais grosseiro (coarsest concept level m=1) da arquitetura VQ-VAE do Next-Concept Modeling diretamente pelo vetor de estado S_18 do NIP permite que um modelo enxuto de 1B de parâmetros sintetize respostas paralelas sem sofrer de miopia esquerda-direita nem de amnésia inter-sessão.',
+    text: 'Condicionar o nível conceitual mais grosseiro (coarsest concept level m=1) da arquitetura VQ-VAE do Next-Concept Modeling diretamente pelo vetor de estado S_18 do NIP permite alinhar o esboço conceitual às hipóteses, pressupostos e conflitos ativos da investigação.',
   },
   {
     id: 'preset-adversarial',
@@ -54,31 +58,34 @@ const PRESET_PERTURBATIONS = [
   },
 ];
 
-const ENERGY_LABELS: Record<EnergyStateLevel, { name: string; desc: string; hardware: string }> = {
+const ENERGY_LABELS: Record<
+  EnergyStateLevel,
+  { name: string; desc: string; hardware: string }
+> = {
   0: {
     name: 'Estado 0: Congelado',
     desc: 'Apenas leitura estática de S_k sem extração estrutural.',
-    hardware: 'CPU ociosa (~0,2 W)',
+    hardware: 'CPU ociosa (referência conceitual)',
   },
   1: {
     name: 'Estado 1: Monitoramento',
     desc: 'Filtragem superficial de ruído operacional (PRUNE_CONTEXT).',
-    hardware: 'CPU / NPU Local (~1,5 W)',
+    hardware: 'CPU / NPU Local (referência conceitual)',
   },
   2: {
     name: 'Estado 2: Investigação Leve',
     desc: 'Extração de delta e propagação amortecida local (d ≤ 3 saltos).',
-    hardware: 'NPU Local + Inferência Enxuta',
+    hardware: 'NPU Local + Inferência Enxuta (referência conceitual)',
   },
   3: {
     name: 'Estado 3: Reorganização Profunda',
     desc: 'Auditoria completa de tensões C_k, barreira PNCP e commit DAG.',
-    hardware: 'NPU / GPU Híbrida sob Demanda',
+    hardware: 'NPU / GPU Híbrida sob Demanda (referência conceitual)',
   },
   4: {
     name: 'Estado 4: Branch & Recompilação Global',
-    desc: 'Bifurcação de hipótese de alto risco e validação multi-escala NCM.',
-    hardware: 'Cluster / NCM Paralelo Full-Scale',
+    desc: 'Bifurcação de hipótese de alto risco e validação estrutural completa.',
+    hardware: 'Cluster / NCM Paralelo (referência conceitual)',
   },
 };
 
@@ -88,6 +95,7 @@ export const AgenticPipelineNcmView: React.FC<AgenticPipelineNcmViewProps> = ({
   ncmEnabled,
   onToggleNcm,
   onChangeEnergyLevel,
+  onRecordExtractionCost,
   onCommitPerturbation,
 }) => {
   const [perturbationText, setPerturbationText] = useState<string>(
@@ -96,7 +104,15 @@ export const AgenticPipelineNcmView: React.FC<AgenticPipelineNcmViewProps> = ({
   const [targetPremiseId, setTargetPremiseId] = useState<string>('H-15');
   const [isRunning, setIsRunning] = useState<boolean>(false);
   const [committedSuccess, setCommittedSuccess] = useState<boolean>(false);
-  const [engineSource, setEngineSource] = useState<string>('Pronto para Execução');
+  const [engineSource, setEngineSource] = useState<string>('Aguardando Execução');
+  const [lastTokensUsed, setLastTokensUsed] = useState<TokenUsageRecord | null>(
+    null
+  );
+  const [lastPrunedIsHeuristic, setLastPrunedIsHeuristic] =
+    useState<boolean>(false);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  const reductions = calculateTokenReductions(snapshot);
 
   const [stages, setStages] = useState<PipelineStageExecution[]>([
     {
@@ -115,7 +131,8 @@ export const AgenticPipelineNcmView: React.FC<AgenticPipelineNcmViewProps> = ({
       name: 'Ingestão de Perturbação',
       invariantRef: 'Invariante I6 (Vínculo Empírico)',
       status: 'completed',
-      summary: 'Par dialógico (u_t, r_t) recebido como candidato a vetor de perturbação Δp_t, não como verdade absoluta.',
+      summary:
+        'Par dialógico (u_t, r_t) recebido como candidato a vetor de perturbação Δp_t, não como verdade absoluta.',
       formulaOrMetric: 'u_t → Δp_t ∈ R^6',
       durationMs: 6,
     },
@@ -125,9 +142,10 @@ export const AgenticPipelineNcmView: React.FC<AgenticPipelineNcmViewProps> = ({
       name: 'Extração Estrutural',
       invariantRef: 'Invariante I2 (Rastreabilidade)',
       status: 'completed',
-      summary: 'Classificação estrutural em H_k, P_k, C_k, Q_k ou EV_k concluída.',
-      formulaOrMetric: 'ΔV_k = {EV-16} · Relação: reforça H-15',
-      durationMs: 38,
+      summary:
+        'Execute o loop para classificar a perturbação via Gemini (ou fallback heurístico explícito).',
+      formulaOrMetric: 'Aguardando execução',
+      durationMs: 0,
     },
     {
       stageNumber: 4,
@@ -135,19 +153,22 @@ export const AgenticPipelineNcmView: React.FC<AgenticPipelineNcmViewProps> = ({
       name: 'Filtragem de Ruído Operacional',
       invariantRef: 'Invariante I5 (Descarte Efêmero)',
       status: 'completed',
-      summary: 'Superfície retórica redundante descartada após compilação do efeito estrutural.',
-      formulaOrMetric: '95,4% de ruído conversacional podado (I(C_op; Y_fut | S_k) ≈ 0)',
-      durationMs: 9,
+      summary:
+        'Descarta superfície retórica cujo efeito estrutural já foi compilado.',
+      formulaOrMetric: 'Aguardando execução',
+      durationMs: 0,
     },
     {
       stageNumber: 5,
       code: 'SIMULATE_IMPACT',
       name: 'Modelagem e Simulação de Cenários',
-      invariantRef: 'Equação (3) (Propagação d ≤ 3)',
+      invariantRef: 'Equação (3) (Propagação d ≤ 3, offset=0)',
       status: 'completed',
-      summary: 'Propagação logística amortecida executada sobre a vizinhança N(h_i) e pressupostos P(h_i).',
-      formulaOrMetric: 's_i^{(k+1)} = σ(λ·σ^{-1}(s_i^{(k)}) + Σ α·LLR − Σ γ(1−c) − Σ β·κ)',
-      durationMs: 14,
+      summary:
+        'Propagação logística amortecida sobre a vizinhança N(h_i) e pressupostos P(h_i).',
+      formulaOrMetric:
+        's_i^{(k+1)} = σ(λ·σ^{-1}(s_i^{(k)}) + Σ α·LLR − Σ γ(1−c) − Σ β·κ)',
+      durationMs: 0,
     },
     {
       stageNumber: 6,
@@ -155,21 +176,28 @@ export const AgenticPipelineNcmView: React.FC<AgenticPipelineNcmViewProps> = ({
       name: 'Auditoria de Conflitos e Tensões',
       invariantRef: 'Invariante I1 (Não-Deleção)',
       status: 'completed',
-      summary: 'Nenhuma hipótese colidente foi apagada; tensões C-02 (κ=0,68) e C-03 (κ=0,42) preservadas.',
+      summary:
+        'Nenhuma hipótese colidente é apagada; tensões C-02 (κ=0,68) e C-03 (κ=0,42) preservadas.',
       formulaOrMetric: 'C_k = {C-02, C-03} (Tensão Cognitiva Persistente)',
-      durationMs: 8,
+      durationMs: 0,
     },
     {
       stageNumber: 7,
       code: 'VERIFY_PNCP',
       name: 'Verificação da Barreira PNCP',
-      invariantRef: 'Invariante I4 & Equação (5)',
+      invariantRef: 'Invariante I4 · Eq. (4) & Eq. (5)',
       status: pncpMetrics.barrierViolated ? 'warning_pncp' : 'completed',
-      summary: pncpMetrics.barrierViolated
-        ? 'Violação detectada! Pergunta aberta q_m ∈ Q_k injetada obrigatoriamente.'
-        : 'Índice de Cristalização dentro da margem segura de revisabilidade epistêmica.',
-      formulaOrMetric: `X_k = ${pncpMetrics.crystallizationIndex.toFixed(3)} ≤ τ_crit = ${pncpMetrics.criticalThreshold.toFixed(3)}`,
-      durationMs: 5,
+      summary: !pncpMetrics.barrierSatisfiable
+        ? 'Barreira PNCP insatisfazível com os parâmetros atuais (τ_crit < 0).'
+        : pncpMetrics.barrierViolated
+        ? 'Violação detectada! Pergunta aberta q_m ∈ Q_k requerida.'
+        : 'Índice de Cristalização X_k (Eq. 4) dentro da margem de revisabilidade.',
+      formulaOrMetric: `X_k (Eq. 4) = ${pncpMetrics.crystallizationIndex.toFixed(
+        6
+      )} ≤ τ_crit = ${pncpMetrics.criticalThreshold.toFixed(
+        6
+      )} · Pressão aux. = ${pncpMetrics.crystallizationPressure.toFixed(4)}`,
+      durationMs: 0,
     },
     {
       stageNumber: 8,
@@ -177,9 +205,10 @@ export const AgenticPipelineNcmView: React.FC<AgenticPipelineNcmViewProps> = ({
       name: 'Proposta de Transição',
       invariantRef: 'Invariante I2 (Operador τ_{k+1})',
       status: 'completed',
-      summary: 'Objeto formal de transformação estrutural τ_{k+1} montado com origem, destino e motivação.',
+      summary:
+        'Monta objeto formal de transformação estrutural τ_{k+1} com origem, destino e motivação.',
       formulaOrMetric: `S_${snapshot.k} —[τ_${snapshot.k + 1}]→ S_${snapshot.k + 1}`,
-      durationMs: 7,
+      durationMs: 0,
     },
     {
       stageNumber: 9,
@@ -187,77 +216,83 @@ export const AgenticPipelineNcmView: React.FC<AgenticPipelineNcmViewProps> = ({
       name: 'Validação de Invariantes (I1–I6)',
       invariantRef: 'Integridade Referencial DAG',
       status: 'completed',
-      summary: 'Verificada ausência de ciclos lógicos viciosos e preservação integral de linhagem causal.',
+      summary:
+        'Verificada integridade referencial do DAG e preservação de linhagem causal.',
       formulaOrMetric: 'DAG Acíclico = VERIFICADO · I1..I6 = OK',
-      durationMs: 4,
+      durationMs: 0,
     },
     {
       stageNumber: 10,
       code: 'COMMIT_SNAPSHOT',
       name: 'Geração de Snapshot',
-      invariantRef: 'Invariante I3 (Hash Criptográfico)',
+      invariantRef: 'Invariante I3 (Hash SHA-256)',
       status: 'completed',
-      summary: 'Snapshot pronto para persistência imutável permitindo diff, branch e rollback cognitivo.',
-      formulaOrMetric: `Hash SHA-DAG: ${snapshot.hash}`,
-      durationMs: 6,
+      summary:
+        'Snapshot pronto para persistência imutável permitindo diff, branch e rollback.',
+      formulaOrMetric: `Hash SHA-256 (12 hex): ${snapshot.hash}`,
+      durationMs: 0,
     },
     {
       stageNumber: 11,
       code: 'SERVE_MIN_CONTEXT',
-      name: 'Síntese de Contexto Mínimo & NCM',
+      name: 'Síntese de Contexto Mínimo & NCM (Simulação)',
       invariantRef: 'Equação (7) (N_NIP ≪ N)',
       status: 'completed',
       summary: ncmEnabled
-        ? 'Subgrafo ativo compilado alimentando diretamente o nível conceitual m=1 do Next-Concept Modeling.'
-        : 'Subgrafo ativo compilado alimentando o LLM em modo autorregressivo enxuto.',
-      formulaOrMetric: `N_NIP = ${snapshot.compiledTokens} tokens (−99,2% vs. 500k brutos)`,
-      durationMs: ncmEnabled ? 18 : 65,
+        ? 'Subgrafo ativo compilado alimentando a simulação conceitual (prompt-based) de condicionamento NCM.'
+        : 'Subgrafo ativo compilado alimentando a síntese autorregressiva sobre contexto mínimo.',
+      formulaOrMetric: `N_NIP = ${snapshot.compiledTokens} tok (−${reductions.reductionVsDialoguePercent.toFixed(
+        1
+      )}% vs. diálogo · −${reductions.reductionVsScenarioPercent.toFixed(
+        1
+      )}% vs. cenário Tabela 2)`,
+      durationMs: 0,
     },
   ]);
 
   const [coarseCodes, setCoarseCodes] = useState<NCMCoarseCode[]>([
     {
-      codeId: 'VQ-L1-01',
+      codeId: 'SIM-M1-01',
       scaleIndex: 1,
       conceptCluster: 'Ancoragem em H-01 e P-01 (Continuidade Estrutural)',
       conditionedByVertices: ['P-01', 'H-01', 'H-15'],
       residualEntropy: 0.27,
       summary:
-        'Inicializa o esboço global da resposta condicionando os códigos VQ-VAE de nível grosseiro às transformações compiladas em S_18.',
+        'Bloco conceitual de alto nível (simulação prompt-based) alinhado às transformações compiladas em S_18.',
     },
     {
-      codeId: 'VQ-L1-02',
+      codeId: 'SIM-M1-02',
       scaleIndex: 1,
       conceptCluster: 'Preservação Não-Eliminatória de Tensões (C-02, C-03)',
       conditionedByVertices: ['C-02', 'C-03', 'P-08'],
       residualEntropy: 0.33,
       summary:
-        'Evita a suavização prematura típica de RAG/MemGPT, mantendo os nós de conflito visíveis no planejamento paralelo.',
+        'Mantém os nós de conflito visíveis no esboço conceitual sem suavização prematura.',
     },
     {
-      codeId: 'VQ-L1-03',
+      codeId: 'SIM-M1-03',
       scaleIndex: 1,
       conceptCluster: 'Restrição Assintótica do PNCP (H-08 e P-12)',
       conditionedByVertices: ['P-12', 'H-08', 'Q-01'],
       residualEntropy: 0.21,
       summary:
-        'Garante que a conclusão sintética preserve margem formal ε_min > 0 para revisão futura de pressupostos.',
+        'Preserva margem formal ε_min > 0 para revisão futura de pressupostos.',
     },
   ]);
 
   const [residualBridges, setResidualBridges] = useState<NCMResidualBridge[]>([
     {
-      stepId: 'RES-M2-01',
-      fromCode: 'VQ-L1-01',
-      toCode: 'VQ-L1-02',
+      stepId: 'SIM-M2-01',
+      fromCode: 'SIM-M1-01',
+      toCode: 'SIM-M1-02',
       logicalConstraint:
-        'Refinamento multiescala coarse-to-fine acoplado à Equação (3) de propagação amortecida.',
+        'Articulação conceitual acoplada à Equação (3) de propagação amortecida.',
       preservedTensionId: 'C-02',
     },
     {
-      stepId: 'RES-M2-02',
-      fromCode: 'VQ-L1-02',
-      toCode: 'VQ-L1-03',
+      stepId: 'SIM-M2-02',
+      fromCode: 'SIM-M1-02',
+      toCode: 'SIM-M1-03',
       logicalConstraint:
         'Separação formal entre estabilização operacional presente (I(a) baixo) e dogmatismo estrutural.',
       preservedTensionId: 'C-03',
@@ -265,7 +300,7 @@ export const AgenticPipelineNcmView: React.FC<AgenticPipelineNcmViewProps> = ({
   ]);
 
   const [synthesizedResponse, setSynthesizedResponse] = useState<string>(
-    '[Síntese Paralela Coarse-to-Fine NCM + NIP]: O estado investigativo S_18 condiciona diretamente a escala conceitual mais grosseira (m=1) do Next-Concept Modeling (arXiv:2610.14162). Dessa forma, o esboço conceitual da resposta já nasce alinhado às hipóteses nucleares (H-01, H-08, H-15), aos pressupostos consolidados (P-01, P-08, P-12) e às tensões cognitivas persistentes (C-02, C-03), reduzindo a latência TTFT para 0,08s (525× mais rápido que janela bruta) e mantendo o Índice de Cristalização Cognitiva X_k sob controle estrito do PNCP.'
+    '[Simulação Conceitual NIP + NCM (prompt-based)]: O estado investigativo S_18 ilustra como o vetor de estado do NIP condiciona o esboço conceitual de mais alto nível (escala m=1) alinhado às hipóteses (H-01, H-08, H-15), pressupostos (P-01, P-08, P-12) e tensões persistentes (C-02, C-03). Execute uma perturbação acima para acionar a extração estrutural real via Gemini ou observar o fallback heurístico.'
   );
 
   const [pendingCommitData, setPendingCommitData] = useState<{
@@ -290,6 +325,8 @@ export const AgenticPipelineNcmView: React.FC<AgenticPipelineNcmViewProps> = ({
 
     setIsRunning(true);
     setCommittedSuccess(false);
+    setErrorMessage(null);
+    const t0 = performance.now();
 
     try {
       const response = await fetch('/api/nip/process-perturbation', {
@@ -305,8 +342,38 @@ export const AgenticPipelineNcmView: React.FC<AgenticPipelineNcmViewProps> = ({
       });
 
       const data = await response.json();
+      if (!response.ok) {
+        throw new Error(data.error || `Erro HTTP ${response.status}`);
+      }
+
+      const elapsedMs = Math.round(performance.now() - t0);
       const res = data.result;
-      setEngineSource(data.source || 'gemini-3.8-flash');
+      const source = String(data.source || 'nip-symbolic-compiler');
+      const isFallback = Boolean(data.isFallback || source === 'nip-symbolic-compiler');
+      const prunedIsHeuristic = Boolean(data.prunedNoiseIsHeuristic || isFallback);
+      const tokensUsed: TokenUsageRecord = data.tokensUsed || {
+        promptTokens: 0,
+        candidatesTokens: 0,
+        totalTokens: 0,
+        measured: false,
+      };
+
+      setEngineSource(source);
+      setLastTokensUsed(tokensUsed);
+      setLastPrunedIsHeuristic(prunedIsHeuristic);
+
+      // Item 8: registra custo real medido de extração na sessão
+      onRecordExtractionCost({
+        id: `EXT-${Date.now()}`,
+        timestamp: new Date().toISOString(),
+        snapshotId: snapshot.id,
+        source,
+        tokensUsed,
+        estimatedReentrySavingsTokens: Math.max(
+          0,
+          snapshot.dialogueTokens - snapshot.compiledTokens
+        ),
+      });
 
       const validCategory: EntityCategory = ['H', 'P', 'C', 'Q', 'EV'].includes(
         res.extractedCategory
@@ -325,13 +392,18 @@ export const AgenticPipelineNcmView: React.FC<AgenticPipelineNcmViewProps> = ({
         ? res.relationToTarget
         : 'reforca';
 
-      const targetExists = snapshot.vertices.some((v) => v.id === res.targetVertexId);
+      const targetExists = snapshot.vertices.some(
+        (v) => v.id === res.targetVertexId
+      );
       const resolvedTargetId = targetExists ? res.targetVertexId : targetPremiseId;
 
-      if (Array.isArray(res.coarseConceptCodes) && res.coarseConceptCodes.length > 0) {
+      if (
+        Array.isArray(res.coarseConceptCodes) &&
+        res.coarseConceptCodes.length > 0
+      ) {
         setCoarseCodes(
           res.coarseConceptCodes.map((c: any, i: number) => ({
-            codeId: c.codeId || `VQ-L1-0${i + 1}`,
+            codeId: c.codeId || `SIM-M1-0${i + 1}`,
             scaleIndex: 1,
             conceptCluster: c.conceptCluster || 'Cluster Conceitual Compilado',
             conditionedByVertices: Array.isArray(c.conditionedByVertices)
@@ -346,10 +418,11 @@ export const AgenticPipelineNcmView: React.FC<AgenticPipelineNcmViewProps> = ({
       if (Array.isArray(res.residualBridges) && res.residualBridges.length > 0) {
         setResidualBridges(
           res.residualBridges.map((b: any, i: number) => ({
-            stepId: b.stepId || `RES-M2-0${i + 1}`,
-            fromCode: b.fromCode || 'VQ-L1-01',
-            toCode: b.toCode || 'VQ-L1-02',
-            logicalConstraint: b.logicalConstraint || 'Restrição estrutural compilada.',
+            stepId: b.stepId || `SIM-M2-0${i + 1}`,
+            fromCode: b.fromCode || 'SIM-M1-01',
+            toCode: b.toCode || 'SIM-M1-02',
+            logicalConstraint:
+              b.logicalConstraint || 'Restrição estrutural compilada.',
             preservedTensionId: b.preservedTensionId || 'C-02',
           }))
         );
@@ -359,45 +432,84 @@ export const AgenticPipelineNcmView: React.FC<AgenticPipelineNcmViewProps> = ({
         setSynthesizedResponse(res.synthesizedResponse);
       }
 
-      const prunedPct = Number(res.prunedNoisePercentage ?? 95.1).toFixed(1);
+      const prunedPct = Number(res.prunedNoisePercentage ?? 95.4).toFixed(1);
 
       setStages((prev) =>
         prev.map((st) => {
           if (st.code === 'EXTRACT_DELTA') {
             return {
               ...st,
-              summary: `Extraído novo vértice [${validCategory}] "${res.extractedTitle}" conectado a ${resolvedTargetId} via '${validRelation}'.`,
+              summary: isFallback
+                ? `[Heurística sem LLM] Extraído [${validCategory}] "${res.extractedTitle}" conectado a ${resolvedTargetId} via '${validRelation}'.`
+                : `[Gemini ${source}] Extraído [${validCategory}] "${res.extractedTitle}" conectado a ${resolvedTargetId} via '${validRelation}'.`,
               formulaOrMetric: `Categoria: ${validCategory} · Alvo: ${resolvedTargetId} (${validRelation})`,
+              durationMs: elapsedMs,
             };
           }
           if (st.code === 'PRUNE_CONTEXT') {
             return {
               ...st,
-              summary: `Superfície retórica descartada (${prunedPct}%), preservando apenas a transformação epistêmica.`,
-              formulaOrMetric: `Podado: ${prunedPct}% · Ganho Γ_NIP = 48,2×`,
+              summary: prunedIsHeuristic
+                ? `Valor de pruning heurístico fixo (${prunedPct}% — não medido; fallback sem LLM).`
+                : `Estimativa de superfície retórica descartada pelo modelo: ${prunedPct}%.`,
+              formulaOrMetric: prunedIsHeuristic
+                ? `Pruning: ${prunedPct}% (heurística fixa, não medido)`
+                : `Pruning estimado: ${prunedPct}%`,
+              durationMs: 2,
             };
           }
           if (st.code === 'SIMULATE_IMPACT') {
             return {
               ...st,
-              summary: `Propagação Eq. (3) simulada sobre ${resolvedTargetId} e vizinhança em d ≤ 3 saltos.`,
-              formulaOrMetric: `LLR = ${Number(res.llrEstimate ?? 1.4).toFixed(2)} · Δc = ${Number(res.premiseSolidityDelta ?? 0.05).toFixed(2)}`,
+              summary: `Propagação Eq. (3) (offset=0) simulada sobre ${resolvedTargetId} e vizinhança em d ≤ 3 saltos.`,
+              formulaOrMetric: `LLR = ${Number(res.llrEstimate ?? 1.4).toFixed(2)}${
+                isFallback ? ' (fixo)' : ''
+              } · Δc = ${Number(res.premiseSolidityDelta ?? 0.05).toFixed(2)}`,
+              durationMs: 3,
+            };
+          }
+          if (st.code === 'VERIFY_PNCP') {
+            return {
+              ...st,
+              status: pncpMetrics.barrierViolated ? 'warning_pncp' : 'completed',
+              summary: !pncpMetrics.barrierSatisfiable
+                ? 'Barreira PNCP insatisfazível com estes parâmetros (τ_crit < 0).'
+                : pncpMetrics.barrierViolated
+                ? 'Violação da Eq. (5) detectada sobre X_k (Eq. 4).'
+                : 'X_k (Eq. 4) dentro da margem segura de revisabilidade.',
+              formulaOrMetric: `X_k (Eq. 4) = ${pncpMetrics.crystallizationIndex.toFixed(
+                6
+              )} ≤ τ_crit = ${pncpMetrics.criticalThreshold.toFixed(
+                6
+              )} · Pressão = ${pncpMetrics.crystallizationPressure.toFixed(4)}`,
+              durationMs: 1,
             };
           }
           if (st.code === 'PROPOSE_COMMIT') {
             return {
               ...st,
-              summary: `Operador proposto: "${res.operatorTitle || 'Atualização Estrutural'}"`,
-              formulaOrMetric: `${res.originConcept?.slice(0, 28)}… → ${res.destinationConcept?.slice(0, 28)}…`,
+              summary: `Operador proposto: "${
+                res.operatorTitle || 'Atualização Estrutural'
+              }"`,
+              formulaOrMetric: `${res.originConcept?.slice(0, 28)}… → ${res.destinationConcept?.slice(
+                0,
+                28
+              )}…`,
+              durationMs: 2,
             };
           }
           if (st.code === 'SERVE_MIN_CONTEXT') {
             return {
               ...st,
               summary: ncmEnabled
-                ? 'Condicionamento NCM Coarse-to-Fine executado sobre os códigos VQ-VAE de escala m=1.'
-                : 'Síntese sequencial autorregressiva gerada a partir do subgrafo ativo.',
-              durationMs: ncmEnabled ? 16 : 68,
+                ? 'Simulação conceitual NCM (prompt-based) gerada sobre a projeção do subgrafo ativo.'
+                : 'Síntese sequencial gerada a partir do subgrafo ativo compilado.',
+              formulaOrMetric: `N_NIP = ${snapshot.compiledTokens} tok (−${reductions.reductionVsDialoguePercent.toFixed(
+                1
+              )}% vs. diálogo · −${reductions.reductionVsScenarioPercent.toFixed(
+                1
+              )}% vs. cenário Tabela 2)`,
+              durationMs: 2,
             };
           }
           return st;
@@ -414,14 +526,19 @@ export const AgenticPipelineNcmView: React.FC<AgenticPipelineNcmViewProps> = ({
         llr: Number(res.llrEstimate ?? 1.4),
         premiseDelta: Number(res.premiseSolidityDelta ?? 0.05),
         operatorTitle: res.operatorTitle || `Compilação sobre ${resolvedTargetId}`,
-        originConcept: res.originConcept || `Estado anterior de ${resolvedTargetId}`,
+        originConcept:
+          res.originConcept || `Estado anterior de ${resolvedTargetId}`,
         destinationConcept:
           res.destinationConcept || `Estado atualizado de ${resolvedTargetId}`,
-        motivation: res.motivation || 'Perturbação dialógica processada no loop de 11 estágios.',
+        motivation:
+          res.motivation ||
+          'Perturbação dialógica processada no loop de 11 estágios.',
         openQuestionText: res.pncpOpenQuestion,
       });
-    } catch (error) {
-      console.error('Erro ao executar pipeline NIP:', error);
+    } catch (error: any) {
+      setErrorMessage(
+        error?.message || 'Erro ao executar o pipeline NIP no servidor.'
+      );
     } finally {
       setIsRunning(false);
     }
@@ -435,18 +552,48 @@ export const AgenticPipelineNcmView: React.FC<AgenticPipelineNcmViewProps> = ({
 
   return (
     <div className="space-y-6">
+      {/* Item 6(a): Banner visível de rotulagem honesta da simulação NCM */}
+      <div className="bg-slate-100 border border-slate-300 px-5 py-3 text-xs text-slate-800 flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <span className="font-mono font-semibold text-slate-900">
+            AVISO METODOLÓGICO NCM:{' '}
+          </span>
+          Simulação conceitual do acoplamento NCM (prompt-based). Não executa a arquitetura VQ-VAE real do arXiv:2610.14162.
+        </div>
+        <span className="font-mono text-[11px] text-slate-600">
+          31× / TTFT 0,08 s = referência do paper NCM (não medido neste app)
+        </span>
+      </div>
+
+      {/* Item 9: Aviso proeminente quando o fallback heurístico sem LLM está ativo */}
+      {engineSource === 'nip-symbolic-compiler' && (
+        <div
+          role="alert"
+          className="bg-amber-50 border border-amber-400 px-5 py-3 text-xs text-amber-950 flex flex-wrap items-center justify-between gap-2"
+        >
+          <div>
+            <span className="font-mono font-semibold">
+              ▲ FALLBACK HEURÍSTICO SEM LLM:{' '}
+            </span>
+            Fallback heurístico sem LLM — extração por palavra-chave, LLR fixo, pruning não medido.
+          </div>
+          <span className="font-mono text-[11px] text-amber-900">
+            Configure GEMINI_API_KEY para extração LLM real
+          </span>
+        </div>
+      )}
+
       {/* Cabeçalho de Controle do Loop Agêntico (Seção 5) e Níveis de Energia (Seção 7.4) */}
       <div className="bg-white border border-slate-200 p-5 flex flex-wrap items-center justify-between gap-4">
         <div>
           <div className="text-xs font-mono text-slate-500">
-            SEÇÃO 5.1 & 2.1 · PIPELINE OPERACIONAL EM 11 ESTÁGIOS + NEXT-CONCEPT MODELING
+            SEÇÃO 5.1 & 2.1 · PIPELINE OPERACIONAL EM 11 ESTÁGIOS + SIMULAÇÃO CONCEITUAL NCM
           </div>
           <h1 className="text-xl font-semibold text-slate-900 mt-1">
-            Motor de Compilação Epistêmica & Condicionamento Hierárquico NCM
+            Motor de Compilação Epistêmica & Condicionamento Conceitual NCM
           </h1>
         </div>
 
-        {/* Seletor de Nível de Energia (Estados 0 a 4 - Seção 7.4) */}
         <div className="flex flex-wrap items-center gap-3">
           <div className="text-xs font-mono text-slate-600">NÍVEL DE ENERGIA:</div>
           <div className="flex items-center bg-slate-100 p-1 border border-slate-200">
@@ -468,7 +615,7 @@ export const AgenticPipelineNcmView: React.FC<AgenticPipelineNcmViewProps> = ({
         </div>
       </div>
 
-      {/* Faixa Informativa do Estado de Energia Ativo */}
+      {/* Faixa Informativa do Estado de Energia + Origem da Extração + Custo Real Medido (Item 8) */}
       <div className="bg-white border border-slate-200 px-5 py-3 flex flex-wrap items-center justify-between gap-4 text-xs font-mono">
         <div>
           <span className="font-semibold text-slate-900">
@@ -478,11 +625,43 @@ export const AgenticPipelineNcmView: React.FC<AgenticPipelineNcmViewProps> = ({
             {ENERGY_LABELS[snapshot.energyLevel].desc}
           </span>
         </div>
-        <div className="text-slate-500">
-          Alocação de Hardware: {ENERGY_LABELS[snapshot.energyLevel].hardware} · Motor:{' '}
-          <span className="text-cyan-700 font-medium">{engineSource}</span>
+        <div className="flex flex-wrap items-center gap-3 text-slate-600">
+          <span>
+            Origem:{' '}
+            <strong
+              className={
+                engineSource === 'nip-symbolic-compiler'
+                  ? 'text-amber-800'
+                  : 'text-cyan-800'
+              }
+            >
+              {engineSource === 'nip-symbolic-compiler'
+                ? 'Fallback Heurístico (Sem LLM)'
+                : engineSource}
+            </strong>
+          </span>
+          <span aria-hidden="true">·</span>
+          <span className="tabular-nums">
+            Custo última extração:{' '}
+            {lastTokensUsed === null ? (
+              'não executada'
+            ) : lastTokensUsed.measured ? (
+              <strong className="text-slate-900">
+                {lastTokensUsed.totalTokens.toLocaleString('pt-BR')} tokens (MEDIDO:{' '}
+                {lastTokensUsed.promptTokens} in / {lastTokensUsed.candidatesTokens} out)
+              </strong>
+            ) : (
+              <strong className="text-amber-800">0 tokens LLM (fallback local)</strong>
+            )}
+          </span>
         </div>
       </div>
+
+      {errorMessage && (
+        <div className="bg-rose-50 border border-rose-300 px-4 py-3 text-xs font-mono text-rose-900">
+          ✖ {errorMessage}
+        </div>
+      )}
 
       {/* Console de Ingestão de Perturbação Dialógica u_t + Opção NCM */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
@@ -494,7 +673,6 @@ export const AgenticPipelineNcmView: React.FC<AgenticPipelineNcmViewProps> = ({
             <span className="text-xs font-mono text-slate-500">Estágios 1–4</span>
           </div>
 
-          {/* Presets Canônicos do Artigo */}
           <div className="space-y-1.5">
             <label className="block text-xs font-medium text-slate-700">
               Cenários de Perturbação do Artigo (Clique para carregar):
@@ -550,14 +728,13 @@ export const AgenticPipelineNcmView: React.FC<AgenticPipelineNcmViewProps> = ({
               />
             </div>
 
-            {/* Opção Explícita de Arquitetura de Síntese: NCM vs. Autorregressivo */}
             <div className="bg-slate-50 border border-slate-200 p-3 space-y-2">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-semibold text-slate-900">
-                  Arquitetura de Geração Intra-Resposta:
+                  Modo de Condicionamento de Prompt:
                 </span>
-                <span className="text-[11px] font-mono text-cyan-700">
-                  arXiv:2610.14162
+                <span className="text-[11px] font-mono text-slate-600">
+                  Ref. arXiv:2610.14162
                 </span>
               </div>
               <div className="grid grid-cols-2 gap-2">
@@ -570,9 +747,9 @@ export const AgenticPipelineNcmView: React.FC<AgenticPipelineNcmViewProps> = ({
                       : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
                   }`}
                 >
-                  <div className="font-mono font-semibold">NIP + NCM</div>
+                  <div className="font-mono font-semibold">NIP + NCM (Simulado)</div>
                   <div className="text-[10px] opacity-80">
-                    Coarse-to-Fine Paralelo (31×)
+                    Esboço m=1→m=3 via prompt (31× = ref. paper)
                   </div>
                 </button>
                 <button
@@ -586,7 +763,7 @@ export const AgenticPipelineNcmView: React.FC<AgenticPipelineNcmViewProps> = ({
                 >
                   <div className="font-mono font-semibold">NIP Isolado</div>
                   <div className="text-[10px] opacity-80">
-                    Autorregressivo Sequencial
+                    Síntese direta sobre contexto mínimo
                   </div>
                 </button>
               </div>
@@ -598,12 +775,11 @@ export const AgenticPipelineNcmView: React.FC<AgenticPipelineNcmViewProps> = ({
               className="w-full py-2.5 px-4 text-xs font-medium bg-cyan-700 text-white hover:bg-cyan-800 disabled:opacity-50 transition-colors"
             >
               {isRunning
-                ? 'Executando 11 Estágios NIP + Compilação NCM...'
-                : 'Executar Loop Agêntico em 11 Estágios (NIP + NCM)'}
+                ? 'Executando 11 Estágios NIP...'
+                : 'Executar Loop Agêntico em 11 Estágios'}
             </button>
           </form>
 
-          {/* Painel de Confirmação de Commit de Snapshot S_{k+1} */}
           {pendingCommitData && (
             <div className="border border-cyan-700 bg-cyan-50/40 p-4 space-y-2.5">
               <div className="flex items-center justify-between">
@@ -637,32 +813,32 @@ export const AgenticPipelineNcmView: React.FC<AgenticPipelineNcmViewProps> = ({
           )}
         </div>
 
-        {/* Coluna Direita (7 cols): Decomposição Hierárquica NCM (m=1, m=2, m=3) & 11 Estágios */}
+        {/* Coluna Direita (7 cols): Decomposição Conceitual NCM & 11 Estágios */}
         <div className="lg:col-span-7 space-y-6">
-          {/* Painel da Sinergia Ortogonal NCM + NIP (Seção 2.1) */}
           <div className="bg-white border border-slate-200 p-5 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-3">
               <div>
                 <h2 className="text-sm font-semibold text-slate-900">
-                  2. Síntese Multiescala Next-Concept Modeling (NCM) Condicionada por S_k
+                  2. Simulação Conceitual de Acoplamento NCM Condicionada por S_k
                 </h2>
                 <p className="text-xs text-slate-500">
                   {ncmEnabled
-                    ? 'Modo Ativo: Planejamento hierárquico VQ-VAE residual do nível grosseiro (m=1) ao fino (m=3).'
-                    : 'Modo Ativo: Geração token-a-token autorregressiva tradicional condicionada pelo contexto mínimo N_NIP.'}
+                    ? 'Simulação prompt-based dos níveis conceituais m=1 → m=2 → m=3 (não executa VQ-VAE real nem mede TTFT).'
+                    : 'Síntese direta condicionada pelo contexto mínimo compilado N_NIP.'}
                 </p>
               </div>
-              <span className="text-xs font-mono text-cyan-800 font-semibold">
-                {ncmEnabled ? 'O(Σ L_m S_m² d)' : 'O(L(|S_k| + M_min)² d)'}
+              <span className="text-xs font-mono text-slate-600">
+                {ncmEnabled
+                  ? 'Ref. teórica: O(Σ L_m S_m² d)'
+                  : 'Ref. teórica: O(L(|S_k|+M_min)² d)'}
               </span>
             </div>
 
             {ncmEnabled ? (
               <div className="space-y-4">
-                {/* Escala m = 1: Coarsest Concept Level (VQ-VAE Discrete Codes) */}
                 <div>
                   <div className="text-xs font-mono text-slate-600 mb-2">
-                    ESCALA m = 1 (COARSEST CONCEPT LEVEL — CÓDIGOS DISCRETOS VQ-VAE CONDICIONADOS POR S_k):
+                    ESCALA m = 1 (ESBOÇO CONCEITUAL DE ALTO NÍVEL — SIMULAÇÃO PROMPT-BASED):
                   </div>
                   <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
                     {coarseCodes.map((code) => (
@@ -674,8 +850,8 @@ export const AgenticPipelineNcmView: React.FC<AgenticPipelineNcmViewProps> = ({
                           <span className="font-semibold text-cyan-800">
                             {code.codeId}
                           </span>
-                          <span className="text-slate-500">
-                            H_res={code.residualEntropy.toFixed(2)}
+                          <span className="text-slate-500 tabular-nums">
+                            H_sim={code.residualEntropy.toFixed(2)}
                           </span>
                         </div>
                         <div className="text-xs font-semibold text-slate-900">
@@ -692,10 +868,9 @@ export const AgenticPipelineNcmView: React.FC<AgenticPipelineNcmViewProps> = ({
                   </div>
                 </div>
 
-                {/* Escala m = 2: Articulação Residual & Preservação de Tensão */}
                 <div>
                   <div className="text-xs font-mono text-slate-600 mb-2">
-                    ESCALA m = 2 (CODIFICAÇÃO RESIDUAL INTERMEDIÁRIA & PRESERVAÇÃO DE TENSÕES C_k):
+                    ESCALA m = 2 (PONTES ESTRUTURAIS & PRESERVAÇÃO DE TENSÕES C_k):
                   </div>
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                     {residualBridges.map((bridge) => (
@@ -723,14 +898,13 @@ export const AgenticPipelineNcmView: React.FC<AgenticPipelineNcmViewProps> = ({
               </div>
             ) : (
               <div className="bg-slate-50 border border-slate-200 p-3 text-xs text-slate-600 font-mono">
-                [Modo Autorregressivo Sequencial]: As escalas hierárquicas VQ-VAE (m=1, m=2) estão desativadas. O modelo decodifica token-a-token diretamente sobre a projeção serializada de S_k ({snapshot.compiledTokens} tokens).
+                [Modo NIP Isolado]: O condicionamento conceitual em camadas m=1/m=2 está desativado. A síntese usa diretamente a projeção compilada de S_k ({snapshot.compiledTokens} tokens).
               </div>
             )}
 
-            {/* Escala m = 3: Síntese Fina Final */}
             <div>
               <div className="text-xs font-mono text-slate-600 mb-1.5">
-                ESCALA m = 3 (SÍNTESE FINA AUDITÁVEL & ALINHADA AO PNCP):
+                ESCALA m = 3 (SÍNTESE ANALÍTICA FINAL):
               </div>
               <div className="bg-slate-900 text-slate-100 p-4 text-xs leading-relaxed font-mono">
                 {synthesizedResponse}
@@ -738,14 +912,17 @@ export const AgenticPipelineNcmView: React.FC<AgenticPipelineNcmViewProps> = ({
             </div>
           </div>
 
-          {/* Tabela Auditável dos 11 Estágios do Pipeline Operacional (Seção 5.1) */}
           <div className="bg-white border border-slate-200 p-5 space-y-3">
             <div className="flex items-center justify-between border-b border-slate-200 pb-3">
               <h2 className="text-sm font-semibold text-slate-900">
                 3. Rastreamento dos 11 Estágios do Loop Agêntico (Invariantes I1 a I6)
               </h2>
               <span className="text-xs font-mono text-slate-500">
-                Ciclo Fechado Simbólico-Probabilístico
+                {lastPrunedIsHeuristic
+                  ? 'Última execução: Fallback Heurístico'
+                  : engineSource === 'Aguardando Execução'
+                  ? 'Pronto'
+                  : `Última execução: ${engineSource}`}
               </span>
             </div>
 
@@ -782,7 +959,7 @@ export const AgenticPipelineNcmView: React.FC<AgenticPipelineNcmViewProps> = ({
                         </div>
                       </td>
                       <td className="py-2.5 text-right font-mono tabular-nums text-slate-600">
-                        {st.durationMs} ms
+                        {st.durationMs > 0 ? `${st.durationMs} ms` : '—'}
                       </td>
                     </tr>
                   ))}

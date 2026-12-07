@@ -1,11 +1,17 @@
 import React, { useState } from 'react';
 import {
+  calculateTokenReductions,
+  HASH_ALGORITHM,
+  runPremiseContradictionValidation,
+} from '../lib/nipMathEngine';
+import {
+  ContradictionValidationResult,
   EntityCategory,
-  EpistemicEdge,
   EpistemicVertex,
   NIPSnapshot,
   PNCPMetrics,
   PNCPParameters,
+  PropagationParams,
   RelationType,
 } from '../types/nip';
 
@@ -13,6 +19,7 @@ interface HypergraphWorkspaceProps {
   snapshot: NIPSnapshot;
   pncpParams: PNCPParameters;
   pncpMetrics: PNCPMetrics;
+  propagationParams: PropagationParams;
   ncmEnabled: boolean;
   onToggleNcm: (enabled: boolean) => void;
   onUpdatePncpParams: (params: PNCPParameters) => void;
@@ -36,11 +43,11 @@ const CATEGORY_LABELS: Record<EntityCategory, string> = {
 };
 
 const CATEGORY_STROKES: Record<EntityCategory, string> = {
-  H: '#0284c7', // sky-600
-  P: '#0f172a', // slate-900
-  C: '#d97706', // amber-600
-  Q: '#7c3aed', // violet-600
-  EV: '#059669', // emerald-600
+  H: '#0284c7',
+  P: '#0f172a',
+  C: '#d97706',
+  Q: '#7c3aed',
+  EV: '#059669',
 };
 
 const RELATION_COLORS: Record<RelationType, string> = {
@@ -56,6 +63,7 @@ export const HypergraphWorkspace: React.FC<HypergraphWorkspaceProps> = ({
   snapshot,
   pncpParams,
   pncpMetrics,
+  propagationParams,
   ncmEnabled,
   onToggleNcm,
   onUpdatePncpParams,
@@ -67,6 +75,8 @@ export const HypergraphWorkspace: React.FC<HypergraphWorkspaceProps> = ({
   const [selectedVertexId, setSelectedVertexId] = useState<string>('H-08');
   const [categoryFilter, setCategoryFilter] = useState<EntityCategory | 'ALL'>('ALL');
   const [showNewEntityModal, setShowNewEntityModal] = useState(false);
+  const [validationResult, setValidationResult] =
+    useState<ContradictionValidationResult | null>(null);
 
   // Estado para inserção manual de nova entidade epistêmica no hipergrafo
   const [newCategory, setNewCategory] = useState<EntityCategory>('EV');
@@ -76,6 +86,7 @@ export const HypergraphWorkspace: React.FC<HypergraphWorkspaceProps> = ({
   const [newRelation, setNewRelation] = useState<RelationType>('reforca');
   const [newInitialS, setNewInitialS] = useState(0.88);
   const [newLlr, setNewLlr] = useState(1.5);
+  const [omitLlrForEstimation, setOmitLlrForEstimation] = useState(false);
 
   const selectedVertex =
     snapshot.vertices.find((v) => v.id === selectedVertexId) || snapshot.vertices[0];
@@ -90,7 +101,8 @@ export const HypergraphWorkspace: React.FC<HypergraphWorkspaceProps> = ({
     (e) => visibleIds.has(e.source) && visibleIds.has(e.target)
   );
 
-  // Calcula os pontos do gráfico Radar de 6 eixos para o vetor \Phi_k(v) = [s, \iota, \kappa, \nu, \delta, \mu]^T
+  const reductions = calculateTokenReductions(snapshot);
+
   const radarAxes = [
     { key: 's', label: 's_i (Estab.)', val: selectedVertex.vector.s },
     { key: 'iota', label: 'ι_i (Influência)', val: selectedVertex.vector.iota },
@@ -116,8 +128,11 @@ export const HypergraphWorkspace: React.FC<HypergraphWorkspaceProps> = ({
     e.preventDefault();
     if (!newTitle.trim() || !newFormulation.trim()) return;
     const prefix = newCategory;
-    const count = snapshot.vertices.filter((v) => v.category === newCategory).length + 16;
+    const count =
+      snapshot.vertices.filter((v) => v.category === newCategory).length + 16;
     const id = `${prefix}-${String(count).padStart(2, '0')}`;
+
+    const isEv = newCategory === 'EV';
 
     onAddVertexAndPropagate(
       {
@@ -125,10 +140,12 @@ export const HypergraphWorkspace: React.FC<HypergraphWorkspaceProps> = ({
         category: newCategory,
         title: newTitle.trim(),
         formulation: newFormulation.trim(),
-        statusLabel: newCategory === 'C' ? `κ = ${newInitialS.toFixed(2)} (Ativo)` : 'Ativo',
+        statusLabel:
+          newCategory === 'C' ? `κ = ${newInitialS.toFixed(2)} (Ativo)` : 'Ativo',
         origin: `Injetado em ${snapshot.id} -> ${newRelation} ${newTargetId}`,
         domain: 'Investigação Ativa',
-        llr: newCategory === 'EV' ? newLlr : undefined,
+        llr: isEv && !omitLlrForEstimation ? newLlr : undefined,
+        llrEstimated: isEv && omitLlrForEstimation ? true : false,
         vector: {
           s: newInitialS,
           iota: 0.82,
@@ -149,15 +166,26 @@ export const HypergraphWorkspace: React.FC<HypergraphWorkspaceProps> = ({
     setSelectedVertexId(id);
   };
 
+  const handleRunContradictionTest = () => {
+    const res = runPremiseContradictionValidation(
+      snapshot,
+      pncpParams.lambda,
+      propagationParams
+    );
+    setValidationResult(res);
+  };
+
   return (
     <div className="space-y-6">
       {/* Barra de Controle Superior do Snapshot e Opção NCM */}
       <div className="bg-white border border-slate-200 p-4 flex flex-wrap items-center justify-between gap-4">
         <div>
-          <div className="flex items-center gap-2 text-xs text-slate-500 font-mono">
+          <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 font-mono">
             <span>SNAPSHOT ATIVO: {snapshot.id}</span>
             <span aria-hidden="true">·</span>
-            <span>HASH: {snapshot.hash}</span>
+            <span>
+              HASH ({HASH_ALGORITHM}): {snapshot.hash}
+            </span>
             <span aria-hidden="true">·</span>
             <span>BRANCH: {snapshot.branch}</span>
             <span aria-hidden="true">·</span>
@@ -169,7 +197,7 @@ export const HypergraphWorkspace: React.FC<HypergraphWorkspaceProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
-          {/* Segmented Control para Modo NCM (arXiv:2610.14162) vs. Autorregressivo */}
+          {/* Segmented Control para Modo NCM (simulação conceitual prompt-based) */}
           <div className="flex items-center bg-slate-100 p-1 border border-slate-200">
             <button
               type="button"
@@ -180,7 +208,7 @@ export const HypergraphWorkspace: React.FC<HypergraphWorkspaceProps> = ({
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              NIP + NCM (Coarse-to-Fine VQ-VAE)
+              NIP + NCM (Simulação Conceitual)
             </button>
             <button
               type="button"
@@ -205,13 +233,31 @@ export const HypergraphWorkspace: React.FC<HypergraphWorkspaceProps> = ({
 
           <button
             type="button"
-            onClick={onResetSnapshot}
+            onClick={() => {
+              onResetSnapshot();
+              setValidationResult(null);
+            }}
             className="px-3 py-2 text-xs font-medium border border-slate-300 text-slate-700 hover:bg-slate-100 transition-colors whitespace-nowrap shrink-0"
           >
             Restaurar S_18 Canônico
           </button>
         </div>
       </div>
+
+      {/* Aviso explícito quando a barreira PNCP (Eq. 5) torna-se insatisfazível (\tau_crit < 0) */}
+      {!pncpMetrics.barrierSatisfiable && (
+        <div
+          role="alert"
+          className="bg-rose-50 border border-rose-300 px-4 py-3 text-xs text-rose-900 flex flex-wrap items-center justify-between gap-2"
+        >
+          <div className="font-medium">
+            ▲ Barreira PNCP insatisfazível com estes parâmetros — recalibre ε_min, η ou τ_mat.
+          </div>
+          <div className="font-mono tabular-nums text-rose-800">
+            τ_crit = {pncpMetrics.criticalThreshold.toFixed(6)} (&lt; 0, sem piso artificial)
+          </div>
+        </div>
+      )}
 
       {/* Modal / Painel Expansível para Injetar Novo Vértice Epistêmico */}
       {showNewEntityModal && (
@@ -221,7 +267,7 @@ export const HypergraphWorkspace: React.FC<HypergraphWorkspaceProps> = ({
         >
           <div className="flex items-center justify-between border-b border-slate-200 pb-3">
             <h2 className="text-sm font-semibold text-slate-900">
-              Injetar Nova Entidade Epistêmica em V_k e Propagar Impacto (Equação 3)
+              Injetar Nova Entidade Epistêmica em V_k e Propagar Impacto (Equação 3, offset = {propagationParams.equilibriumOffset})
             </h2>
             <button
               type="button"
@@ -285,20 +331,20 @@ export const HypergraphWorkspace: React.FC<HypergraphWorkspaceProps> = ({
               </select>
             </div>
 
-            <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">
-                {newCategory === 'EV'
+            <div className="space-y-1.5">
+              <label className="block text-xs font-medium text-slate-700">
+                {newCategory === 'EV' && !omitLlrForEstimation
                   ? `Razão LLR(e_m | h_i): ${newLlr.toFixed(2)}`
                   : `Estabilidade Inicial s_i: ${newInitialS.toFixed(2)}`}
               </label>
-              {newCategory === 'EV' ? (
+              {newCategory === 'EV' && !omitLlrForEstimation ? (
                 <input
                   type="range"
                   min="-2.5"
                   max="2.5"
                   step="0.05"
                   value={newLlr}
-                  onChange={(e) => setNewLlr( parseFloat(e.target.value) )}
+                  onChange={(e) => setNewLlr(parseFloat(e.target.value))}
                   className="w-full accent-cyan-700"
                 />
               ) : (
@@ -311,6 +357,17 @@ export const HypergraphWorkspace: React.FC<HypergraphWorkspaceProps> = ({
                   onChange={(e) => setNewInitialS(parseFloat(e.target.value))}
                   className="w-full accent-cyan-700"
                 />
+              )}
+              {newCategory === 'EV' && (
+                <label className="flex items-center gap-1.5 text-[11px] text-slate-600 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={omitLlrForEstimation}
+                    onChange={(e) => setOmitLlrForEstimation(e.target.checked)}
+                    className="accent-slate-900"
+                  />
+                  Omitir LLR explícito (marcar como LLR estimado)
+                </label>
               )}
             </div>
           </div>
@@ -336,7 +393,7 @@ export const HypergraphWorkspace: React.FC<HypergraphWorkspaceProps> = ({
               <input
                 type="text"
                 required
-                placeholder="Ex: A execução do loop NIP em Estado 1 consome < 12MB de RAM mantendo invariantes I1-I6."
+                placeholder="Ex: A execução do loop NIP em Estado 1 mantém invariantes I1-I6."
                 value={newFormulation}
                 onChange={(e) => setNewFormulation(e.target.value)}
                 className="w-full border border-slate-300 px-3 py-2 text-xs text-slate-900"
@@ -355,97 +412,130 @@ export const HypergraphWorkspace: React.FC<HypergraphWorkspaceProps> = ({
         </form>
       )}
 
-      {/* Faixa de Telemetria Matemática: PNCP (Equações 4 e 5) e Sinergia NCM */}
+      {/* Faixa de Telemetria Matemática: Eq. (4), Pressão Auxiliar, Eq. (5), Contabilidade Separada */}
       <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
+        {/* Card 1: X_k (Eq. 4) + Pressão Auxiliar com Tooltip */}
         <div className="bg-white border border-slate-200 p-4">
           <div className="text-xs text-slate-500 font-mono">
-            ÍNDICE DE CRISTALIZAÇÃO (X_k)
+            ÍNDICE DE CRISTALIZAÇÃO X_k (EQ. 4)
           </div>
           <div className="mt-1 flex items-baseline gap-2">
             <span className="text-2xl font-mono font-semibold tabular-nums text-slate-900">
-              {pncpMetrics.crystallizationIndex.toFixed(4)}
+              {pncpMetrics.crystallizationIndex.toFixed(6)}
             </span>
-            <span className="text-xs font-mono text-slate-500">
+            <span className="text-xs font-mono text-slate-500 tabular-nums">
               / τ_crit {pncpMetrics.criticalThreshold.toFixed(4)}
             </span>
           </div>
-          <div className="mt-2 text-xs font-mono">
-            {pncpMetrics.barrierViolated ? (
+          <div
+            className="mt-1.5 text-xs font-mono text-slate-600 cursor-help"
+            title={`Pressão de Cristalização Auxiliar (${pncpMetrics.formulaMeta.version}): blend heurístico w=[${pncpMetrics.formulaMeta.blendWeights.join(
+              ', '
+            )}], exp=${pncpMetrics.formulaMeta.confidenceExponent}, offset=${
+              pncpMetrics.formulaMeta.confidenceOffset
+            }, damping=${pncpMetrics.formulaMeta.questionDampingPerQ}/Q (cap ${
+              pncpMetrics.formulaMeta.questionDampingCap
+            }). Diferente da Eq. (4) pura (1 − H/log2(M)), captura convergência conjunta de s_i alto.`}
+          >
+            Pressão auxiliar:{' '}
+            <span className="font-semibold text-slate-800 tabular-nums">
+              {pncpMetrics.crystallizationPressure.toFixed(4)}
+            </span>{' '}
+            <span className="underline decoration-dotted text-slate-400">
+              (info)
+            </span>
+          </div>
+          <div className="mt-1.5 text-xs font-mono">
+            {!pncpMetrics.barrierSatisfiable ? (
+              <span className="text-rose-700 font-medium">
+                ✖ INSATISFAZÍVEL (τ_crit &lt; 0)
+              </span>
+            ) : pncpMetrics.barrierViolated ? (
               <span className="text-rose-700 font-medium">
                 ▲ BARREIRA PNCP VIOLADA — EXPANSÃO ATIVA
               </span>
             ) : (
-              <span className="text-emerald-700 font-medium">
+              <span className="text-emerald-700 font-medium tabular-nums">
                 ● NOMINAL (Margem: +{pncpMetrics.marginRemaining.toFixed(4)})
               </span>
             )}
           </div>
         </div>
 
+        {/* Card 2: Entropia de Shannon */}
         <div className="bg-white border border-slate-200 p-4">
           <div className="text-xs text-slate-500 font-mono">
             ENTROPIA DE SHANNON H(H_k)
           </div>
           <div className="mt-1 flex items-baseline gap-2">
             <span className="text-2xl font-mono font-semibold tabular-nums text-slate-900">
-              {pncpMetrics.shannonEntropy.toFixed(4)}
+              {pncpMetrics.shannonEntropy.toFixed(6)}
             </span>
-            <span className="text-xs font-mono text-slate-500">
+            <span className="text-xs font-mono text-slate-500 tabular-nums">
               bits (Máx: {pncpMetrics.maxEntropy.toFixed(3)})
             </span>
           </div>
           <div className="mt-2 text-xs text-slate-500 font-mono">
             Hipótese Dominante: {pncpMetrics.dominantHypothesisId || 'N/A'}
           </div>
+          <div className="mt-1 text-[11px] text-slate-500 font-mono tabular-nums">
+            Maturidade μ̄_k = {pncpMetrics.meanEmpiricalMaturity.toFixed(4)} · |V_k| ={' '}
+            {snapshot.vertices.length}
+          </div>
         </div>
 
+        {/* Card 3: Contabilidade de Tokens Separada (Item 4) */}
         <div className="bg-white border border-slate-200 p-4">
           <div className="text-xs text-slate-500 font-mono">
-            MATURIDADE EMPÍRICA MÉDIA (μ̄_k)
+            COMPACTAÇÃO DE TOKENS ({snapshot.compiledTokens} TOK)
           </div>
           <div className="mt-1 flex items-baseline gap-2">
             <span className="text-2xl font-mono font-semibold tabular-nums text-slate-900">
-              {pncpMetrics.meanEmpiricalMaturity.toFixed(4)}
+              −{reductions.reductionVsDialoguePercent.toFixed(1)}%
             </span>
             <span className="text-xs font-mono text-slate-500">
-              · |V_k| = {snapshot.vertices.length} nós
+              vs. diálogo tokenizado
             </span>
           </div>
-          <div className="mt-2 text-xs text-slate-500 font-mono">
-            Arestas Ativas |E_k| = {snapshot.edges.length} relações
+          <div className="mt-1.5 text-xs font-mono text-slate-600 tabular-nums">
+            Diálogo: {snapshot.rawWordsEquivalent.toLocaleString('pt-BR')} pal. ≈{' '}
+            {snapshot.dialogueTokens.toLocaleString('pt-BR')} tok (×1,35)
+          </div>
+          <div className="mt-1 text-[11px] font-mono text-cyan-800 tabular-nums">
+            vs. cenário Tabela 2 ({snapshot.scenarioCumulativeTokens.toLocaleString('pt-BR')} tok): −
+            {reductions.reductionVsScenarioPercent.toFixed(1)}%
           </div>
         </div>
 
+        {/* Card 4: Rotulagem Honesta do NCM (Item 6) */}
         <div className="bg-white border border-slate-200 p-4">
           <div className="text-xs text-slate-500 font-mono">
-            ACOPLAMENTO ORTOGONAL NCM
+            MODO NCM (SIMULAÇÃO CONCEITUAL)
           </div>
           <div className="mt-1 flex items-baseline gap-2">
-            <span className="text-2xl font-mono font-semibold tabular-nums text-cyan-700">
-              {ncmEnabled ? '0.08 s' : '0.65 s'}
-            </span>
-            <span className="text-xs font-mono text-slate-500">
-              TTFT ({ncmEnabled ? '525× vs Bruto' : '64.6× vs Bruto'})
+            <span className="text-lg font-mono font-semibold text-cyan-800">
+              {ncmEnabled ? 'Prompt Condicionado' : 'Autorregressivo NIP'}
             </span>
           </div>
-          <div className="mt-2 text-xs text-slate-500 font-mono">
-            {ncmEnabled
-              ? 'Escala m=1 condicionada por S_k'
-              : 'Geração sequencial token-a-token'}
+          <div className="mt-1.5 text-[11px] text-slate-600 font-mono">
+            Ref. paper NCM (não medido neste app): TTFT 0,08 s / até 31×
+          </div>
+          <div className="mt-1 text-[11px] text-slate-500 font-mono">
+            Sem execução real de VQ-VAE nesta interface
           </div>
         </div>
       </div>
 
-      {/* Console Assimétrico Principal: 3 Colunas (Parâmetros PNCP | Canvas do Hipergrafo | Inspetor Vetorial 6D) */}
+      {/* Console Assimétrico Principal: 3 Colunas */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        {/* Coluna Esquerda (3 cols): Calibração da Barreira PNCP (Equação 5) e Perturbação Direta de Pressupostos */}
+        {/* Coluna Esquerda (3 cols): Calibração Eq. (5) + Perturbação de Pressupostos + Teste de Validação */}
         <div className="lg:col-span-3 bg-white border border-slate-200 p-4 space-y-5">
           <div>
             <h2 className="text-sm font-semibold text-slate-900">
               Calibração da Barreira PNCP (Eq. 5)
             </h2>
             <p className="text-xs text-slate-500 mt-1">
-              Ajuste os parâmetros da Invariante Arquitetural 3.1 para testar o bloqueio contra dogmatismo.
+              Sem piso artificial: se τ_crit &lt; 0, o regime é sinalizado como insatisfazível.
             </p>
           </div>
 
@@ -471,9 +561,6 @@ export const HypergraphWorkspace: React.FC<HypergraphWorkspaceProps> = ({
                 }
                 className="w-full accent-slate-900 mt-1"
               />
-              <div className="text-[11px] text-slate-500">
-                Em I(a) → 1, a cautela η amplifica a barreira anti-cristalização.
-              </div>
             </div>
 
             <div>
@@ -486,7 +573,7 @@ export const HypergraphWorkspace: React.FC<HypergraphWorkspaceProps> = ({
               <input
                 type="range"
                 min="0.05"
-                max="0.45"
+                max="0.50"
                 step="0.01"
                 value={pncpParams.epsilonMin}
                 onChange={(e) =>
@@ -508,14 +595,37 @@ export const HypergraphWorkspace: React.FC<HypergraphWorkspaceProps> = ({
               </div>
               <input
                 type="range"
-                min="0.2"
-                max="2.0"
+                min="0.20"
+                max="2.50"
                 step="0.05"
                 value={pncpParams.eta}
                 onChange={(e) =>
                   onUpdatePncpParams({
                     ...pncpParams,
                     eta: parseFloat(e.target.value),
+                  })
+                }
+                className="w-full accent-slate-900 mt-1"
+              />
+            </div>
+
+            <div>
+              <div className="flex justify-between text-xs font-mono">
+                <span className="text-slate-700">Peso Maturidade τ_mat</span>
+                <span className="font-semibold text-slate-900 tabular-nums">
+                  {pncpParams.tauMat.toFixed(2)}
+                </span>
+              </div>
+              <input
+                type="range"
+                min="0.00"
+                max="1.20"
+                step="0.02"
+                value={pncpParams.tauMat}
+                onChange={(e) =>
+                  onUpdatePncpParams({
+                    ...pncpParams,
+                    tauMat: parseFloat(e.target.value),
                   })
                 }
                 className="w-full accent-slate-900 mt-1"
@@ -546,17 +656,17 @@ export const HypergraphWorkspace: React.FC<HypergraphWorkspaceProps> = ({
             </div>
           </div>
 
-          {/* Botão de Expansão Reflexiva de Pressupostos (Invariante 3.1) */}
+          {/* Fórmula Ativa Eq. (5) + Botão de Expansão Reflexiva */}
           <div className="border-t border-slate-200 pt-3 space-y-2">
             <div className="text-xs font-mono text-slate-600">
-              FÓRMULA ATIVA (EQ. 5):
+              EQ. (4) vs. EQ. (5) (SEM PISO):
             </div>
-            <div className="bg-slate-50 border border-slate-200 p-2.5 text-[11px] font-mono text-slate-800">
-              X_k ({pncpMetrics.crystallizationIndex.toFixed(3)}) ≤ 1 −{' '}
+            <div className="bg-slate-50 border border-slate-200 p-2.5 text-[11px] font-mono text-slate-800 tabular-nums">
+              X_k ({pncpMetrics.crystallizationIndex.toFixed(6)}) ≤ 1 −{' '}
               {pncpParams.epsilonMin.toFixed(2)}·exp({pncpParams.eta.toFixed(2)}·
               {pncpParams.irreversibility.toFixed(2)} − {pncpParams.tauMat.toFixed(2)}·
               {pncpMetrics.meanEmpiricalMaturity.toFixed(2)}) ={' '}
-              {pncpMetrics.criticalThreshold.toFixed(3)}
+              {pncpMetrics.criticalThreshold.toFixed(6)}
             </div>
             <button
               type="button"
@@ -574,10 +684,10 @@ export const HypergraphWorkspace: React.FC<HypergraphWorkspaceProps> = ({
           {/* Perturbação Rápida de Pressupostos Subjacentes c(p_j) */}
           <div className="border-t border-slate-200 pt-3 space-y-3">
             <h3 className="text-xs font-semibold text-slate-900">
-              Teste de Queda de Pressuposto c(p_j) (Eq. 3)
+              Propagação Local c(p_j) (Eq. 3 · offset = {propagationParams.equilibriumOffset})
             </h3>
             <p className="text-[11px] text-slate-500">
-              Reduza a solidez de um pressuposto para observar o decaimento amortecido nas hipóteses dependentes sem deleção:
+              Reduza um pressuposto para propagar decaimento apenas nos ramos dependentes (d ≤ {propagationParams.hops} saltos):
             </p>
             {snapshot.vertices
               .filter((v) => v.category === 'P')
@@ -609,6 +719,36 @@ export const HypergraphWorkspace: React.FC<HypergraphWorkspaceProps> = ({
                 </div>
               ))}
           </div>
+
+          {/* Item 7(d): Teste Executável de Validação de Contradição em P-01 */}
+          <div className="border-t border-slate-200 pt-3 space-y-2">
+            <button
+              type="button"
+              onClick={handleRunContradictionTest}
+              className="w-full py-2 px-3 text-xs font-medium border border-cyan-700 text-cyan-800 hover:bg-cyan-50 transition-colors"
+            >
+              Validar Contradição em P-01 (Seção 6 · offset=0)
+            </button>
+            {validationResult && (
+              <div
+                className={`p-2.5 text-[11px] font-mono border leading-relaxed ${
+                  validationResult.passed
+                    ? 'bg-emerald-50 border-emerald-300 text-emerald-900'
+                    : 'bg-rose-50 border-rose-300 text-rose-900'
+                }`}
+              >
+                <div className="font-semibold">
+                  {validationResult.passed
+                    ? '✓ TESTE APROVADO (offset = 0)'
+                    : '✖ TESTE FALHOU'}
+                </div>
+                <div className="mt-1">{validationResult.summary}</div>
+                <div className="mt-1 text-[10px] text-slate-600">
+                  Subgrafo afetado: {validationResult.affectedBranchIds.join(' · ')}
+                </div>
+              </div>
+            )}
+          </div>
         </div>
 
         {/* Coluna Central (6 cols): Visualizador Interativo do Hipergrafo S_k */}
@@ -635,7 +775,6 @@ export const HypergraphWorkspace: React.FC<HypergraphWorkspaceProps> = ({
             </span>
           </div>
 
-          {/* Canvas SVG do Hipergrafo */}
           <div className="relative bg-slate-50 border border-slate-200 overflow-x-auto">
             <svg
               viewBox="0 0 1160 540"
@@ -655,14 +794,12 @@ export const HypergraphWorkspace: React.FC<HypergraphWorkspaceProps> = ({
                 </marker>
               </defs>
 
-              {/* Grade Coordenada Sutil */}
               <g stroke="#e2e8f0" strokeWidth="1">
                 <line x1="280" y1="0" x2="280" y2="540" strokeDasharray="4 4" />
                 <line x1="590" y1="0" x2="590" y2="540" strokeDasharray="4 4" />
                 <line x1="890" y1="0" x2="890" y2="540" strokeDasharray="4 4" />
               </g>
 
-              {/* Cabeçalhos de Camada Epistêmica no Canvas */}
               <g className="font-mono text-[11px]" fill="#64748b">
                 <text x="40" y="26">
                   CAMADA 1: PRESSUPOSTOS (P_k)
@@ -678,7 +815,6 @@ export const HypergraphWorkspace: React.FC<HypergraphWorkspaceProps> = ({
                 </text>
               </g>
 
-              {/* Arestas Direcionadas Rotuladas E_k */}
               {visibleEdges.map((edge) => {
                 const sourceNode = snapshot.vertices.find((v) => v.id === edge.source);
                 const targetNode = snapshot.vertices.find((v) => v.id === edge.target);
@@ -728,7 +864,6 @@ export const HypergraphWorkspace: React.FC<HypergraphWorkspaceProps> = ({
                 );
               })}
 
-              {/* Vértices Epistêmicos V_k */}
               {visibleVertices.map((vertex) => {
                 const isSelected = vertex.id === selectedVertex.id;
                 const stroke = CATEGORY_STROKES[vertex.category];
@@ -748,7 +883,6 @@ export const HypergraphWorkspace: React.FC<HypergraphWorkspaceProps> = ({
                       stroke={stroke}
                       strokeWidth={isSelected ? '2.5' : '1.25'}
                     />
-                    {/* Indicador Superior de Partição e ID */}
                     <rect x="0" y="0" width="116" height="16" fill={stroke} />
                     <text
                       x="6"
@@ -770,7 +904,6 @@ export const HypergraphWorkspace: React.FC<HypergraphWorkspaceProps> = ({
                         : `s=${vertex.vector.s.toFixed(2)}`}
                     </text>
 
-                    {/* Título Resumido */}
                     <text
                       x="6"
                       y="32"
@@ -782,7 +915,6 @@ export const HypergraphWorkspace: React.FC<HypergraphWorkspaceProps> = ({
                         : vertex.title}
                     </text>
 
-                    {/* Barra de Estabilidade Operacional s_i */}
                     <rect x="6" y="42" width="84" height="5" fill="#e2e8f0" />
                     <rect x="6" y="42" width={barWidth} height="5" fill={stroke} />
                     <text
@@ -791,7 +923,9 @@ export const HypergraphWorkspace: React.FC<HypergraphWorkspaceProps> = ({
                       fill="#64748b"
                       className="font-mono text-[9px]"
                     >
-                      {vertex.statusLabel.slice(0, 18)}
+                      {vertex.category === 'EV' && vertex.llrEstimated
+                        ? 'LLR estimado'
+                        : vertex.statusLabel.slice(0, 18)}
                     </text>
                   </g>
                 );
@@ -799,7 +933,6 @@ export const HypergraphWorkspace: React.FC<HypergraphWorkspaceProps> = ({
             </svg>
           </div>
 
-          {/* Legenda Estrutural Sem Pílulas Decorativas */}
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 font-mono pt-1">
             <div>
               <span>P_k: Pressupostos</span>
@@ -812,7 +945,7 @@ export const HypergraphWorkspace: React.FC<HypergraphWorkspaceProps> = ({
               <span className="mx-2">·</span>
               <span className="text-violet-700">Q_k: Perguntas Abertas</span>
             </div>
-            <div>Propagação local amortecida: d ≤ 3 saltos</div>
+            <div>Propagação local: d ≤ {propagationParams.hops} saltos · offset = {propagationParams.equilibriumOffset}</div>
           </div>
         </div>
 
@@ -828,14 +961,29 @@ export const HypergraphWorkspace: React.FC<HypergraphWorkspaceProps> = ({
             <p className="text-xs text-slate-600 mt-1.5 leading-relaxed">
               {selectedVertex.formulation}
             </p>
-            <div className="mt-2 text-[11px] font-mono text-slate-500">
-              <span>Linhagem: {selectedVertex.origin}</span>
-              <span className="mx-1.5">·</span>
-              <span>Status: {selectedVertex.statusLabel}</span>
+            <div className="mt-2 text-[11px] font-mono text-slate-500 space-y-0.5">
+              <div>
+                <span>Linhagem: {selectedVertex.origin}</span>
+                <span className="mx-1.5">·</span>
+                <span>Status: {selectedVertex.statusLabel}</span>
+              </div>
+              {selectedVertex.category === 'EV' && (
+                <div className="pt-1">
+                  {selectedVertex.llr !== undefined && !selectedVertex.llrEstimated ? (
+                    <span className="text-emerald-700 font-semibold">
+                      LLR explícito: {selectedVertex.llr.toFixed(2)}
+                    </span>
+                  ) : (
+                    <span className="text-amber-800 font-semibold">
+                      ▲ LLR estimado (ausente no vértice — estimado de s_i ×{' '}
+                      {propagationParams.llrFallbackMultiplier})
+                    </span>
+                  )}
+                </div>
+              )}
             </div>
           </div>
 
-          {/* Gráfico Radar Poligonal 6D (Equação 2) */}
           <div>
             <div className="flex items-center justify-between text-xs font-mono text-slate-700 mb-1">
               <span>VETOR DE ESTADO v({selectedVertex.id}) ∈ [0,1]⁶</span>
@@ -843,7 +991,6 @@ export const HypergraphWorkspace: React.FC<HypergraphWorkspaceProps> = ({
             </div>
             <div className="bg-slate-50 border border-slate-200 flex justify-center py-2">
               <svg width="220" height="220" viewBox="0 0 220 220">
-                {/* Polígonos concêntricos de calibração */}
                 {[0.25, 0.5, 0.75, 1.0].map((level) => {
                   const pts = radarAxes
                     .map((_, idx) => {
@@ -866,7 +1013,6 @@ export const HypergraphWorkspace: React.FC<HypergraphWorkspaceProps> = ({
                   );
                 })}
 
-                {/* Eixos Radiais */}
                 {radarAxes.map((axis, idx) => {
                   const angle =
                     (Math.PI * 2 * idx) / radarAxes.length - Math.PI / 2;
@@ -897,7 +1043,6 @@ export const HypergraphWorkspace: React.FC<HypergraphWorkspaceProps> = ({
                   );
                 })}
 
-                {/* Polígono Preenchido do Vértice Selecionado */}
                 <polygon
                   points={radarPolygonPoints}
                   fill="rgba(2, 132, 199, 0.22)"
@@ -908,10 +1053,12 @@ export const HypergraphWorkspace: React.FC<HypergraphWorkspaceProps> = ({
             </div>
           </div>
 
-          {/* Leitura Tabular das 6 Dimensões + Controle de Perturbação Individual */}
           <div className="space-y-2 border-t border-slate-200 pt-3">
             {radarAxes.map((axis) => (
-              <div key={axis.key} className="flex items-center justify-between text-xs font-mono">
+              <div
+                key={axis.key}
+                className="flex items-center justify-between text-xs font-mono"
+              >
                 <span className="text-slate-600">{axis.label}</span>
                 <div className="flex items-center gap-2">
                   <div className="w-24 h-2 bg-slate-200 overflow-hidden">
@@ -928,7 +1075,6 @@ export const HypergraphWorkspace: React.FC<HypergraphWorkspaceProps> = ({
             ))}
           </div>
 
-          {/* Perturbador Direto do Vértice Selecionado */}
           <div className="border-t border-slate-200 pt-3 space-y-1.5">
             <div className="flex justify-between text-xs font-mono">
               <span className="text-slate-700">
@@ -951,7 +1097,7 @@ export const HypergraphWorkspace: React.FC<HypergraphWorkspaceProps> = ({
               className="w-full accent-cyan-700"
             />
             <p className="text-[11px] text-slate-500">
-              Ao mover o controle, a Equação (3) propaga a perturbação instantaneamente em todas as hipóteses conectadas.
+              Ao mover o controle, a Equação (3) propaga a perturbação nos ramos dependentes (d ≤ {propagationParams.hops} saltos, sem calibração circular).
             </p>
           </div>
         </div>
